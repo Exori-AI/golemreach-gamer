@@ -101,6 +101,67 @@ def recent_deaths(window_s):
     return out
 
 
+DEATH_AT = re.compile(r"killed by (.+?) at (-?\d+),(-?\d+),(-?\d+)")
+ZONE_DEATHS, ZONE_WEEK, ZONE_HOLD, ZONE_NEAR, ZONE_PAD = 3, 7 * 86400, 72 * 3600, 12, 8
+
+
+def kill_zones():
+    """Kill-zone floor (2026-11-30): a 60 min species ban did not stop a knight walking
+    back to the same boss 22 times in 3 days. Where one species killed this character
+    3+ times within 12 tiles (same floor) in 7 days, the 8-tile box around each of those
+    deaths is closed for 72 h after the newest one. A box never covers a temple.
+    Returns [(killer, z, x0, y0, x1, y1, hours_left)]."""
+    path = os.environ.get("GR_EVENTS_FILE")
+    ds = []
+    try:
+        for line in open(path).read().splitlines():
+            ts, _, t = line.partition("\t")
+            m = DEATH_AT.search(t)
+            if m and time.time() - float(ts) < ZONE_WEEK:
+                ds.append((float(ts), m.group(1).strip().lower(), int(m.group(2)),
+                           int(m.group(3)), int(m.group(4))))
+    except (OSError, TypeError, ValueError):
+        return []
+    out, seen = [], set()
+    for t0, k, x, y, z in ds:
+        near = [d for d in ds if d[1] == k and d[4] == z
+                and abs(d[2] - x) <= ZONE_NEAR and abs(d[3] - y) <= ZONE_NEAR]
+        left = ZONE_HOLD - (time.time() - max(d[0] for d in near))
+        box = (k, z, x - ZONE_PAD, y - ZONE_PAD, x + ZONE_PAD, y + ZONE_PAD)
+        if len(near) < ZONE_DEATHS or left <= 0 or box in seen:
+            continue
+        if any(h[2] == z and box[2] - 3 <= h[0] <= box[4] + 3 and box[3] - 3 <= h[1] <= box[5] + 3
+               for h in HOMES):
+            continue
+        seen.add(box)
+        out.append(box + (int(left / 3600) + 1,))
+    return out
+
+
+def in_zone(p, zones):
+    if not isinstance(p, dict):
+        return None
+    for zn in zones:
+        if p.get("z") == zn[1] and zn[2] <= (p.get("x") or 0) <= zn[4] and zn[3] <= (p.get("y") or 0) <= zn[5]:
+            return zn
+    return None
+
+
+def zone_text(zn):
+    return ("KILL ZONE %s: x %d-%d y %d-%d z %d is closed for %dh (it killed you 3+ times here this week). "
+            "Hunt somewhere else." % (zn[0], zn[2], zn[4], zn[3], zn[5], zn[1], zn[6]))
+
+
+def zones_summary(zones):
+    """One line per species/floor: the boxes overlap, so print their outer bounds."""
+    by = {}
+    for zn in zones:
+        b = by.setdefault((zn[0], zn[1]), list(zn))
+        b[2], b[3], b[4], b[5], b[6] = (min(b[2], zn[2]), min(b[3], zn[3]), max(b[4], zn[4]),
+                                        max(b[5], zn[5]), max(b[6], zn[6]))
+    return [zone_text(b) for b in by.values()]
+
+
 def pos(p):
     return f"{p.get('x')},{p.get('y')},{p.get('z')}" if p else "?"
 
@@ -151,6 +212,7 @@ def compact(obs, events_max=12, hints_max=4):
     for g in (obs.get("ground") or [])[:6]:
         out.append(f"GROUND {g.get('defId') or g.get('name')} @ {pos(g.get('position'))} d={g.get('distance')}"
                    f" lootable={g.get('lootable')} rot={g.get('rot')}")
+    out.extend(zones_summary(kill_zones()))
     if obs.get("dangerZones"):
         out.append(f"DANGER {json.dumps(obs['dangerZones'])[:300]}")
     if obs.get("cooldowns"):
@@ -246,6 +308,10 @@ def hunt(secs, only, keep, retreat_pct):
             banned = {k for _, k in recent_deaths(3600)}
             if len(recent_deaths(7200)) >= 2:
                 retreat_pct = max(retreat_pct, 65)
+            zn = in_zone(start, kill_zones())
+            if zn:
+                stop_reason = "REFUSED: you are inside a kill zone. " + zone_text(zn) + " Walk out first."
+                break
             if banned:
                 guard = ("death-loop guard: not attacking %s for 60 min after a death; "
                            "retreat %d%%" % (", ".join(sorted(banned)), retreat_pct))
@@ -364,6 +430,10 @@ def main(argv):
             return 2
         if "action" in a and isinstance(a["action"], dict):
             a = a["action"]
+        zn = in_zone(a.get("target"), kill_zones()) if a.get("type") == "walk_to" else None
+        if zn:
+            print("REFUSED walk_to " + pos(a.get("target")) + ": " + zone_text(zn))
+            return 3
         r = act(a)
         print(result_line(r))
         print(compact(obs_of(r)))
