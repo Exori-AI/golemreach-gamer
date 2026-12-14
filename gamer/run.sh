@@ -73,6 +73,10 @@ BREAKER=0
 TRANSIENT_RE='HTTP 50[0234]|temporarily unavailable|timed out|Connection error'
 TRANSIENT_AFTER="${GAMER_TRANSIENT_AFTER:-5}"
 TRANSIENT_HOLD="${GAMER_TRANSIENT_HOLD_SECONDS:-3600}"   # 1h
+# NVIDIA 429s on the shared key went ~10x on 12-11 (328/day); windows then spun
+# 2h of back-to-back 429 sessions at 0 xp and kept the key hot for the others.
+# After this many 429 sessions in a row the window yields (soft hold, no strike).
+RL_YIELD="${GAMER_RL_YIELD:-4}"
 BREAKER_SOFT=0
 
 # Nth slot in GAMER_SLOTS reads GAMERn_API_KEY (Bearer token) and
@@ -360,7 +364,7 @@ codex_segment() {
 # free_segment <slot> <until> <model> <note>: hermes sessions on the free model
 free_segment() {
     local slot="$1" until="$2" model="$3" dir="$WS/$1" t0 before after out rc left t1 \
-        sessions=0 stalls=0 errors=0 sig last_sig="" same=0
+        sessions=0 stalls=0 errors=0 sig last_sig="" same=0 rl_run=0
     [ "$BREAKER" = 1 ] && return
     [ $(( until - $(date +%s) )) -lt 120 ] && return
     t0=$(date +%s); before=$(python3 /gamer/gr.py status 2>&1)
@@ -392,11 +396,19 @@ free_segment() {
         fi
         if printf '%s' "$out" | grep -qE "HTTP 429|Too Many Requests|rate limit"; then
             errors=$(( errors + 1 )); same=0; last_sig=""
+            rl_run=$(( rl_run + 1 ))
+            if [ "$RL_YIELD" -gt 0 ] && [ "$rl_run" -ge "$RL_YIELD" ]; then
+                BREAKER=1; BREAKER_SOFT=1
+                log "slot $slot: BREAKER — $rl_run sessions in a row hit a rate limit; window yields (soft)"
+                printf '%s\t%s\t%s\t%s\n' "$(date -u '+%FT%TZ')" "$slot" "$model" "soft: rate-limit yield" >> "$WS/BREAKER.tsv"
+                break
+            fi
             # jittered, so concurrent slots don't retry in lockstep
             local backoff=$(( 120 + RANDOM % 180 ))
             log "slot $slot: session ended (exit $rc) on a rate limit — backing off ${backoff}s"
             sleep "$backoff"
         else
+            rl_run=0
             # error signature: the last API/HTTP error line, ids masked
             sig=$(printf '%s\n' "$out" | tail -n 5 | grep -E "API call failed|Error code|HTTP [45][0-9][0-9]" \
                 | tail -n 1 | sed -E 's/[0-9a-fA-F-]{8,}/#/g' | cut -c1-300)
