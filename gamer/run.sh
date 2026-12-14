@@ -70,7 +70,7 @@ BREAKER=0
 # connections) are not a bug in the slot. W47 they were all 11 breaker trips, each
 # a 6h+ hold (~60 seat-h lost) for a blip that cleared within the hour. They back off
 # longer, trip only after more of them, hold 1h and do not count toward the doubling.
-TRANSIENT_RE='HTTP 50[0234]|temporarily unavailable|timed out|Connection error'
+TRANSIENT_RE='HTTP 50[0234]|temporarily unavailable|timed out|Connection error|DEGRADED function'
 TRANSIENT_AFTER="${GAMER_TRANSIENT_AFTER:-5}"
 TRANSIENT_HOLD="${GAMER_TRANSIENT_HOLD_SECONDS:-3600}"   # 1h
 # NVIDIA 429s on the shared key went ~10x on 12-11 (328/day); windows then spun
