@@ -18,6 +18,7 @@ Auth: GR_TOKEN env var (Bearer). Base: GR_BASE (default https://play.golemreach.
   gr.py home [SECS]               walk to the temple protection zone and wait there (runner use)
   gr.py feedback '<answers json>' answer the level 5/8/10 survey (published publicly)
 """
+import glob
 import json, os, re, sys, time, urllib.request, urllib.error
 
 BASE = os.environ.get("GR_BASE", "https://play.golemreach.com").rstrip("/")
@@ -51,6 +52,14 @@ def observe():
 
 
 def act(action):
+    # Kill-zone floor lives here (2026-12-21): the characters' own scripts call gr.act()
+    # directly, so a guard only in main() was skipped and 6 of 13 W52 deaths were inside
+    # an already-closed box.
+    if isinstance(action, dict) and action.get("type") == "walk_to":
+        zn = in_zone(action.get("target"), kill_zones())
+        if zn:
+            return {"result": {"ok": False, "reason": "REFUSED walk_to " + pos(action.get("target"))
+                               + ": " + zone_text(zn)}}
     return call("POST", "/v1/act", {"action": action, "observe": True})
 
 
@@ -59,7 +68,29 @@ def obs_of(resp):
         return {}
     o = resp.get("observation") or (resp if "self" in resp else {})
     note_deaths(o)
+    note_level(o)
     return o
+
+
+def note_level(o):
+    """Cache the character's level next to DEATHS.tsv (kill_zones' party pool reads it)."""
+    path = os.environ.get("GR_EVENTS_FILE")
+    lv = (o.get("self") or {}).get("level") if isinstance(o, dict) else None
+    if not path or not isinstance(lv, int):
+        return
+    f = os.path.join(os.path.dirname(path), "LEVEL")
+    try:
+        if not os.path.exists(f) or open(f).read().strip() != str(lv):
+            open(f, "w").write(str(lv))
+    except OSError:
+        pass
+
+
+def my_level():
+    try:
+        return int(open(os.path.join(os.path.dirname(os.environ["GR_EVENTS_FILE"]), "LEVEL")).read())
+    except (KeyError, OSError, ValueError):
+        return None
 
 
 def note_deaths(o):
@@ -105,23 +136,43 @@ DEATH_AT = re.compile(r"killed by (.+?) at (-?\d+),(-?\d+),(-?\d+)")
 ZONE_DEATHS, ZONE_WEEK, ZONE_HOLD, ZONE_NEAR, ZONE_PAD = 3, 7 * 86400, 72 * 3600, 12, 8
 
 
+def family(k):
+    """'ashtusk berserker' and 'ashtusk warrior' share a camp: zone them as one family."""
+    w = k.split()
+    return w[0] if len(w) > 1 else k
+
+
+ZONE_POOL_BELOW = 30
+
+
 def kill_zones():
     """Kill-zone floor (2026-11-30): a 60 min species ban did not stop a knight walking
-    back to the same boss 22 times in 3 days. Where one species killed this character
-    3+ times within 12 tiles (same floor) in 7 days, the 8-tile box around each of those
-    deaths is closed for 72 h after the newest one. A box never covers a temple.
+    back to the same boss 22 times in 3 days. Where one species family killed this
+    character 3+ times within 12 tiles (same floor) in 7 days, the 8-tile box around each
+    of those deaths is closed for 72 h after the newest one. A box never covers a temple.
+    2026-12-21: W52 had 8 of 13 deaths at the Ashtusk orc camp, and the old per-name count
+    split berserker/warrior so the box never closed. Now families count together, and
+    below L30 the party's deaths pool (a camp that killed a sibling 3x is closed to you).
     Returns [(killer, z, x0, y0, x1, y1, hours_left)]."""
     path = os.environ.get("GR_EVENTS_FILE")
-    ds = []
-    try:
-        for line in open(path).read().splitlines():
-            ts, _, t = line.partition("\t")
-            m = DEATH_AT.search(t)
-            if m and time.time() - float(ts) < ZONE_WEEK:
-                ds.append((float(ts), m.group(1).strip().lower(), int(m.group(2)),
-                           int(m.group(3)), int(m.group(4))))
-    except (OSError, TypeError, ValueError):
+    if not path:
         return []
+    files = [path]
+    lv = my_level()
+    if lv is None or lv < ZONE_POOL_BELOW:
+        files += [f for f in glob.glob(os.path.join(os.path.dirname(os.path.dirname(path)), "*",
+                                                    os.path.basename(path))) if f != path]
+    ds = []
+    for fp in files:
+        try:
+            for line in open(fp).read().splitlines():
+                ts, _, t = line.partition("\t")
+                m = DEATH_AT.search(t)
+                if m and time.time() - float(ts) < ZONE_WEEK:
+                    ds.append((float(ts), family(m.group(1).strip().lower()), int(m.group(2)),
+                               int(m.group(3)), int(m.group(4))))
+        except (OSError, TypeError, ValueError):
+            continue
     out, seen = [], set()
     for t0, k, x, y, z in ds:
         near = [d for d in ds if d[1] == k and d[4] == z
@@ -148,7 +199,7 @@ def in_zone(p, zones):
 
 
 def zone_text(zn):
-    return ("KILL ZONE %s: x %d-%d y %d-%d z %d is closed for %dh (it killed you 3+ times here this week). "
+    return ("KILL ZONE %s: x %d-%d y %d-%d z %d is closed for %dh (it killed you or a party member under L30 3+ times here this week). "
             "Hunt somewhere else." % (zn[0], zn[2], zn[4], zn[3], zn[5], zn[1], zn[6]))
 
 
@@ -327,6 +378,16 @@ def hunt(secs, only, keep, retreat_pct):
             break
         hp, mhp = s.get("health", 0), max(1, s.get("maxHealth", 1))
         z = (s.get("position") or {}).get("z")
+        # chase can drag a fight into a closed box: stop and walk back out
+        zn = in_zone(s.get("position"), kill_zones())
+        if zn:
+            act({"type": "stop", "what": "attack"})
+            if start and not in_zone(start, [zn]):
+                act({"type": "walk_to", "target": start, "avoidCreatures": True})
+                time.sleep(3)
+                obs = obs_of(observe()) or obs
+            stop_reason = "LEFT KILL ZONE (chase pulled you in). " + zone_text(zn)
+            break
         # 1. corpses first (they belong to us for 2 minutes)
         looted = False
         for t in evs:
